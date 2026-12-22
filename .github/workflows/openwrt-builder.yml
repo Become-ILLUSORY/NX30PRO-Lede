@@ -1,0 +1,230 @@
+name: Build H3C-NX30PRO (ImmortalWrt 25.12)
+
+on:
+  repository_dispatch:
+  workflow_dispatch:
+
+env:
+  # 源码树：chasey-dev/immortalwrt-mt798x-rebase，分支 25.12，内核 6.12
+  REPO_URL: https://github.com/chasey-dev/immortalwrt-mt798x-rebase.git
+  REPO_BRANCH: 25.12
+  CONFIG_FILE: H3C-NX30PRO.config
+  DIY_P1_SH: diy-part1.sh
+  UPLOAD_BIN_DIR: true
+  UPLOAD_FIRMWARE: true
+  UPLOAD_RELEASE: true
+  TZ: Asia/Shanghai
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    - name: 检查服务器配置
+      run: |
+        echo "--------------------------CPU 信息--------------------------"
+        echo "CPU 核心及版本：$(grep -m1 'model name' /proc/cpuinfo | cut -f2 -d:)"
+        echo "逻辑核心数：$(nproc)"
+        echo "--------------------------内存信息--------------------------"
+        free -h
+        echo "--------------------------硬盘信息--------------------------"
+        df -hT /
+
+    - name: 初始化编译环境
+      env:
+        DEBIAN_FRONTEND: noninteractive
+      run: |
+        sudo rm -rf /etc/apt/sources.list.d/* /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+        sudo docker image prune --all --force
+        sudo -E apt-get -qq update
+        sudo -E apt-get -qq install ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+        bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext gcc-multilib \
+        g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 libelf-dev \
+        libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses5-dev libncursesw5 \
+        libncursesw5-dev libpython3-dev libreadline-dev libssl-dev libtool lld llvm lrzsz mkisofs msmtp \
+        nano ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply \
+        python3-docutils python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig \
+        texinfo uglifyjs upx-ucl unzip wget xmlto xxd zlib1g-dev libfuse-dev python3-setuptools
+        sudo -E apt-get -qq autoremove --purge
+        sudo -E apt-get -qq clean
+        sudo timedatectl set-timezone "$TZ"
+
+    - name: ccache 缓存
+      uses: actions/cache@v4
+      with:
+        path: openwrt/.ccache
+        key: ccache-nx30pro-2512-${{ github.sha }}
+        restore-keys: |
+          ccache-nx30pro-2512-
+          ccache-nx30pro-
+
+    - name: Clone source code
+      run: |
+        git clone --depth=1 $REPO_URL -b $REPO_BRANCH openwrt
+        cd openwrt
+        echo "内核版本：$(grep -m1 'KERNEL_PATCHVER' target/linux/mediatek/Makefile)"
+        echo "是否用 apk：$(grep -m1 -A1 'config USE_APK' config/Config-build.in | tail -1)"
+
+    - name: 加入自定义包（OpenWrt-nikki concord）
+      run: |
+        chmod +x $DIY_P1_SH
+        cd openwrt
+        $GITHUB_WORKSPACE/$DIY_P1_SH
+
+    - name: Update feeds
+      run: |
+        cd openwrt
+        ./scripts/feeds update -a
+
+    - name: Install feeds
+      run: cd openwrt && ./scripts/feeds install -a
+
+    - name: Load custom configuration
+      run: |
+        [ -e files ] && cp -r files openwrt/files
+        [ -e $CONFIG_FILE ] && cp $CONFIG_FILE openwrt/.config
+
+    - name: 生成配置（make defconfig）
+      run: |
+        cd openwrt
+        cp .config .config.requested
+        make defconfig
+        echo "==== 请求 $(grep -c '^CONFIG_PACKAGE_.*=y$' .config.requested) 个包，defconfig 后 $(grep -c '^CONFIG_PACKAGE_.*=y$' .config) 个 ===="
+        echo "---- 被 defconfig 丢弃的包（应为空）----"
+        comm -23 \
+          <(grep '^CONFIG_PACKAGE_.*=y$' .config.requested | sort) \
+          <(grep '^CONFIG_PACKAGE_.*=y$' .config | sort) || true
+
+    - name: 关键配置门禁
+      run: |
+        cd openwrt
+        fail=0
+        check() {
+          if grep -qE "^$1=y$" .config; then
+            echo "  ✓ $2"
+          else
+            echo "::error::缺少关键配置 $1（$2）"
+            fail=1
+          fi
+        }
+        check CONFIG_TARGET_mediatek_filogic_DEVICE_h3c_magic-nx30-pro-mtkuboot "机型 mtkuboot"
+        check CONFIG_PACKAGE_nikki "nikki"
+        check CONFIG_PACKAGE_luci-app-nikki "luci-app-nikki"
+        check CONFIG_PACKAGE_concord "concord 核心"
+        check CONFIG_PACKAGE_natmap "natmap"
+        check CONFIG_PACKAGE_luci-app-natmap "luci-app-natmap"
+        check CONFIG_PACKAGE_kmod-inet-diag "nikki 依赖"
+        check CONFIG_PACKAGE_kmod-tun "nikki 依赖"
+        check CONFIG_PACKAGE_kmod-nft-socket "nikki 依赖"
+        check CONFIG_PACKAGE_kmod-nft-tproxy "nikki 依赖"
+        check CONFIG_PACKAGE_kmod-dummy "nikki 依赖"
+        check CONFIG_PACKAGE_ca-bundle "CA 证书"
+        check CONFIG_PACKAGE_apk-mbedtls "apk mbedtls"
+        check CONFIG_PACKAGE_libustream-mbedtls "libustream mbedtls"
+        grep -qE '^CONFIG_LIBCURL_MBEDTLS=y$' .config || { echo "::error::curl 未使用 mbedtls"; fail=1; }
+        grep -qE '^CONFIG_PACKAGE_libopenssl=y$' .config && { echo "::error::libopenssl 被拉回来了"; fail=1; }
+        grep -qE '^CONFIG_PACKAGE_wpad-openssl=y$' .config && { echo "::error::wpad-openssl 被拉回来了"; fail=1; }
+        check CONFIG_PACKAGE_kmod-mt_wifi "mt_wifi"
+        check CONFIG_PACKAGE_kmod-warp "WARP"
+        check CONFIG_PACKAGE_kmod-mediatek_hnat "HNAT"
+        check CONFIG_PACKAGE_kmod-zram "zram"
+        check CONFIG_KERNEL_ZRAM_BACKEND_ZSTD "zram zstd"
+        check CONFIG_KERNEL_ZRAM_DEF_COMP_ZSTD "zram 默认 zstd"
+        check CONFIG_PACKAGE_luci-app-mtwifi-cfg "MTK WiFi 配置页"
+        check CONFIG_PACKAGE_luci-app-turboacc-mtk "turboacc"
+        check CONFIG_PACKAGE_luci-app-eqos-mtk "eqos"
+        grep -qE '^CONFIG_WARP_CHIPSET="mt7981"$' .config || { echo "::error::WARP_CHIPSET 不是 mt7981"; fail=1; }
+        grep -qE '^CONFIG_TARGET_SQUASHFS_BLOCK_SIZE=1024$' .config || { echo "::error::squashfs 块大小不是 1024"; fail=1; }
+        [ $fail -eq 0 ] && echo "==== 门禁全部通过 ====" || exit 1
+
+    - name: Download package
+      run: |
+        cd openwrt
+        make download -j$(($(nproc) * 3 / 2))
+        find dl -size -1024c -exec ls -l {} \;
+        find dl -size -1024c -exec rm -f {} \;
+
+    - name: Compile the firmware
+      id: compile
+      run: |
+        cd openwrt
+        echo "CPU $(nproc) 线程，用 $(($(nproc) * 3 / 2)) 线程编译"
+        make -j$(($(nproc) * 3 / 2)) || make -j1 || make -j1 V=s
+        echo "status=success" >> $GITHUB_OUTPUT
+        DEV=$(grep -E '^CONFIG_TARGET_DEVICE_[A-Za-z0-9_]+_DEVICE_[A-Za-z0-9_.-]+=y$' .config \
+              | grep -v '_PACKAGES_' \
+              | sed -E 's/^CONFIG_TARGET_DEVICE_.*_DEVICE_(.*)=y$/\1/' \
+              | head -1)
+        [ -z "$DEV" ] && DEV="unknown"
+        echo "DEVICE_NAME=_${DEV}" >> $GITHUB_ENV
+        echo "机型: $DEV"
+        echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> $GITHUB_ENV
+
+    - name: 编译结果自检
+      if: (!cancelled())
+      run: |
+        cd openwrt
+        echo "---- 产物 ----"
+        ls -la bin/targets/*/*/ 2>/dev/null | head -30
+        grep -E '^CONFIG_(KERNEL_)?ZRAM_DEF_COMP' .config || true
+
+    - name: Check space usage
+      if: (!cancelled())
+      run: df -hT
+
+    - name: Upload bin directory
+      uses: actions/upload-artifact@v4
+      if: steps.compile.outputs.status == 'success' && env.UPLOAD_BIN_DIR == 'true'
+      with:
+        name: OpenWrt_bin${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
+        path: openwrt/bin
+
+    - name: Organize files
+      id: organize
+      if: env.UPLOAD_FIRMWARE == 'true' && !cancelled()
+      run: |
+        cd openwrt/bin/targets/*/*
+        rm -rf packages
+        echo "FIRMWARE=$PWD" >> $GITHUB_ENV
+        echo "status=success" >> $GITHUB_OUTPUT
+
+    - name: Upload firmware directory
+      uses: actions/upload-artifact@v4
+      if: steps.organize.outputs.status == 'success' && !cancelled()
+      with:
+        name: OpenWrt_firmware${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
+        path: ${{ env.FIRMWARE }}
+
+    - name: Generate release tag
+      id: tag
+      if: env.UPLOAD_RELEASE == 'true' && !cancelled()
+      run: |
+        echo "release_tag=$(date +"%Y.%m.%d-%H%M")" >> $GITHUB_OUTPUT
+        touch release.txt
+        echo "源码：chasey-dev/immortalwrt-mt798x-rebase @ 25.12（内核 6.12）" >> release.txt
+        echo "机型：H3C Magic NX30 Pro（MTK U-Boot layout）" >> release.txt
+        echo "内置：natmap、nikki（concord 核心）、luci-app-mtwifi-cfg、turboacc、eqos、UPnP、argon 主题" >> release.txt
+        echo "status=success" >> $GITHUB_OUTPUT
+
+    - name: Upload firmware to release
+      uses: softprops/action-gh-release@v2
+      if: steps.tag.outputs.status == 'success' && !cancelled()
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      with:
+        tag_name: ${{ steps.tag.outputs.release_tag }}
+        body_path: release.txt
+        files: ${{ env.FIRMWARE }}/*
+
+    - name: Delete workflow runs
+      uses: Mattraks/delete-workflow-runs@v2
+      with:
+        retain_days: 1
+        keep_minimum_runs: 3

@@ -1,0 +1,20 @@
+services:
+  immortalwrt-build:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        USER_ID: "1000"
+        GROUP_ID: "1000"
+    image: immortalwrt-build:25.12
+    container_name: immortalwrt-build
+    hostname: immortalwrt-build
+    tty: true
+    stdin_open: true
+    working_dir: /home/builder/immortalwrt
+    command: sleep infinity
+    restart: unless-stopped
+    volumes:
+      - ./immortalwrt:/home/builder/immortalwrt
+    environment:
+      - TZ=Asia/Shanghai

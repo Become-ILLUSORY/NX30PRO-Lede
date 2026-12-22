@@ -1,0 +1,12 @@
+#!/bin/sh
+[ -z "$(uci -q get system.@system[0].zram_comp_algo)" ] && \
+	uci -q set system.@system[0].zram_comp_algo='zstd'
+uci -q set system.@system[0].swappiness='100'
+uci -q commit system
+
+# OpenWrt 不会把 system.swappiness 应用到内核，这里写 sysctl.conf 并立即生效
+grep -q '^vm\.swappiness' /etc/sysctl.conf 2>/dev/null || \
+	echo 'vm.swappiness=100' >> /etc/sysctl.conf
+sysctl -e -w vm.swappiness=100 >/dev/null 2>&1
+
+exit 0
